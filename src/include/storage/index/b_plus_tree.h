@@ -10,6 +10,7 @@
 //===----------------------------------------------------------------------===//
 #pragma once
 
+#include <mutex>  // NOLINT
 #include <queue>
 #include <string>
 #include <vector>
@@ -75,12 +76,40 @@ class BPlusTree {
   void RemoveFromFile(const std::string &file_name, Transaction *transaction = nullptr);
 
  private:
+  enum class Operation { READ, INSERT, DELETE };
+
   void UpdateRootPageId(int insert_record = 0);
+
+  /** Descend to the leaf that should hold `key`, latching pages with crabbing. */
+  auto FindLeafPage(const KeyType &key, Operation op, Transaction *transaction, bool left_most = false) -> Page *;
+  /** Recompute the smallest key contained in the subtree rooted at `page_id`. */
+  auto GetMinKeyOfSubtree(page_id_t page_id) -> KeyType;
+  /** Release every latch held through `transaction`'s page set and unpin the pages. */
+  void UnlockAndUnpinAll(Transaction *transaction, Operation op);
+  /** Find an already latched page in the transaction's page set. */
+  auto FindLatchedPage(Transaction *transaction, page_id_t page_id) -> Page *;
+  /** Propagate a split to the parent chain. */
+  void InsertIntoParent(BPlusTreePage *old_node, const KeyType &key, BPlusTreePage *new_node, Transaction *transaction);
+  /** Rebalance `node` after a deletion. */
+  void CoalesceOrRedistribute(Page *node_page, BPlusTreePage *node, Transaction *transaction);
+  void Coalesce(Page *left_page, BPlusTreePage *left, Page *right_page, BPlusTreePage *right, InternalPage *parent,
+                int right_index, Transaction *transaction);
+  void Redistribute(Page *left_page, BPlusTreePage *left, Page *right_page, BPlusTreePage *right, InternalPage *parent,
+                    int right_index);
+  /** Handle root shrink/emptying. */
+  void AdjustRoot(Page *root_page, BPlusTreePage *root, Transaction *transaction);
+  /** Reset the separating key at `index` of `parent` from its right subtree. */
+  void FixParentKey(InternalPage *parent, int index);
+  /** Replace `node`'s parent id with `parent_id`. */
+  void SetParent(BPlusTreePage *node, page_id_t parent_id, Transaction *transaction);
 
   /* Debug Routines for FREE!! */
   void ToGraph(BPlusTreePage *page, BufferPoolManager *bpm, std::ofstream &out) const;
 
   void ToString(BPlusTreePage *page, BufferPoolManager *bpm) const;
+
+  /** Protects root_page_id_ updates. */
+  std::mutex root_latch_;
 
   // member variable
   std::string index_name_;

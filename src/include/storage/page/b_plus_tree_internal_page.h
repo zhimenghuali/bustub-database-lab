@@ -41,6 +41,28 @@ class BPlusTreeInternalPage : public BPlusTreePage {
   auto KeyAt(int index) const -> KeyType;
   void SetKeyAt(int index, const KeyType &key);
   auto ValueAt(int index) const -> ValueType;
+  void SetValueAt(int index, const ValueType &value);
+  auto GetItem(int index) const -> const MappingType &;
+
+  /** @return the child page id that `key` should descend to. */
+  auto Lookup(const KeyType &key, const KeyComparator &comparator) const -> ValueType;
+  /** @return the index of the child pointer equal to `key` (uses index 0 sentinel key too). */
+  auto LookupIndex(const KeyType &key, const KeyComparator &comparator) const -> int;
+  /** @return the index of the child pointer whose value equals `value`, or -1. */
+  auto ValueIndex(const ValueType &value) const -> int;
+
+  /** Insert (key, value) right after the entry holding `old_value`; returns the new key index. */
+  auto InsertNodeAfter(const ValueType &old_value, const KeyType &new_key, const ValueType &new_value) -> int;
+  void RemoveAt(int index);
+
+  /** Move the upper half of this page's entries into `recipient`. */
+  void MoveHalfTo(BPlusTreeInternalPage *recipient);
+  /** Move every entry into `recipient`; `middle_key` becomes the key of recipient's first entry. */
+  void MoveAllTo(BPlusTreeInternalPage *recipient, const KeyType &middle_key);
+  /** Move this page's first child to the end of `recipient`, pushing `middle_key` up. */
+  void MoveFirstToEndOf(BPlusTreeInternalPage *recipient, const KeyType &middle_key);
+  /** Move this page's last child to the front of `recipient`, pushing `middle_key` up. */
+  void MoveLastToFrontOf(BPlusTreeInternalPage *recipient, const KeyType &middle_key);
 
  private:
   // Flexible array member for page data.
