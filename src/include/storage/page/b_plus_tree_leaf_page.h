@@ -49,6 +49,27 @@ class BPlusTreeLeafPage : public BPlusTreePage {
   auto GetNextPageId() const -> page_id_t;
   void SetNextPageId(page_id_t next_page_id);
   auto KeyAt(int index) const -> KeyType;
+  void SetKeyAt(int index, const KeyType &key);
+  auto ValueAt(int index) const -> ValueType;
+  void SetValueAt(int index, const ValueType &value);
+  auto GetItem(int index) const -> const MappingType &;
+
+  /** @return index of the first key >= key, or GetSize() if none. */
+  auto LowerBound(const KeyType &key, const KeyComparator &comparator) const -> int;
+  /** @return index of the exact match, or -1 if absent. */
+  auto Lookup(const KeyType &key, const KeyComparator &comparator) const -> int;
+  /** @return true if the pair was inserted (key absent and room available). */
+  auto Insert(const KeyType &key, const ValueType &value, const KeyComparator &comparator) -> bool;
+  void RemoveAt(int index);
+
+  /** Move the upper half of this page's entries into `recipient`. */
+  void MoveHalfTo(BPlusTreeLeafPage *recipient);
+  /** Move every entry into `recipient` (used on merge). */
+  void MoveAllTo(BPlusTreeLeafPage *recipient);
+  /** Move this page's first entry to the end of `recipient`. */
+  void MoveFirstToEndOf(BPlusTreeLeafPage *recipient);
+  /** Move this page's last entry to the front of `recipient`. */
+  void MoveLastToFrontOf(BPlusTreeLeafPage *recipient);
 
  private:
   page_id_t next_page_id_;

@@ -17,6 +17,7 @@
 - P1 三个核心模块已在 `main` 完成。
 - 主干现有 **62 个测试**：29 个官方测试、24 个其他回归测试、9 个 F 模块测试。F 测试通过 PR #15 正式纳入主干。
 - 2026-11-23，PR #13 的合并曾遗漏 `NewPgImp`、`FetchPgImp` 和 `FlushFrame`；PR #14 回退该合并后，PR #15 仅重新加入 F 测试和删除顺序改进，完整保留主干实现。本次验收以 `b906f7a` 为准，见 [最新验收记录](docs/project1_验收记录_2026-11-23.md)。
+- P2（B+ 树索引）在 project2 分支完成：页面类、插入/删除/点查、范围迭代器、并发 latch crabbing。P2 分支基于 main 的 P1 实现，**未修改任何 P1 文件**。
 
 ## 开发环境
 
@@ -88,6 +89,21 @@ F 测试已在主干，可以单独运行：
 
 不要用尚未实现的 P2/P3 测试来判断 P1 是否完成。`tools/project1/verify.sh` 的 Debug、ASAN/UBSAN、TSan 阶段正式覆盖 62 个测试，格式/lint 的文件清单也包含 F 测试；提交包阶段仍只运行 29 个官方测试。
 
+## P2 测试（project2 分支）
+
+```bash
+cd build
+make b_plus_tree_insert_test b_plus_tree_delete_test b_plus_tree_concurrent_test -j$(nproc)
+./test/b_plus_tree_insert_test
+./test/b_plus_tree_delete_test
+./test/b_plus_tree_concurrent_test
+```
+
+已验证：insert 3/3、delete 2/2、concurrent 5/5 全部通过（基于 `main` 的 P1 实现）。
+
+> 本机 WSL 的 ASan 与内核 6.18 存在 ASLR 兼容问题，直接运行任意测试有约 20~40% 概率随机 segfault
+> （与作业无关的 `type_test` 也会崩）。用 `setarch x86_64 -R ./test/xxx_test` 运行可稳定。
+> 另：`build_support/*.py` 若为 CRLF 行尾，`make format` 会报 `python3\r: No such file`，需转成 LF。
 ## 格式和检查
 
 ```bash
