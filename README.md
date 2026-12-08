@@ -15,9 +15,9 @@
 ## 当前进度
 
 - P1 三个核心模块已在 `main` 完成。
-- 主干现有 **62 个测试**：29 个官方测试、24 个其他回归测试、9 个 F 模块测试。F 测试通过 PR #15 正式纳入主干。
+- 主干现有 **62 个 P1 测试**：29 个官方测试、24 个其他回归测试、9 个 F 模块测试。F 测试通过 PR #15 正式纳入主干。
 - 2026-11-23，PR #13 的合并曾遗漏 `NewPgImp`、`FetchPgImp` 和 `FlushFrame`；PR #14 回退该合并后，PR #15 仅重新加入 F 测试和删除顺序改进，完整保留主干实现。本次验收以 `b906f7a` 为准，见 [最新验收记录](docs/project1_验收记录_2026-11-23.md)。
-- P2（B+ 树索引）在 project2 分支完成：页面类、插入/删除/点查、范围迭代器、并发 latch crabbing。P2 分支基于 main 的 P1 实现，**未修改任何 P1 文件**。
+- P2（B+ 树索引）已合入 `main`，包含页面类、插入、删除、点查、范围迭代器和并发 latch crabbing。
 
 ## 开发环境
 
@@ -87,24 +87,24 @@ F 测试已在主干，可以单独运行：
 ./build/test/buffer_pool_manager_instance_f_test
 ```
 
-不要用尚未实现的 P2/P3 测试来判断 P1 是否完成。`tools/project1/verify.sh` 的 Debug、ASAN/UBSAN、TSan 阶段正式覆盖 62 个测试，格式/lint 的文件清单也包含 F 测试；提交包阶段仍只运行 29 个官方测试。
+P1 验收只运行 P1 测试。`tools/project1/verify.sh` 的 Debug、ASAN/UBSAN、TSan 阶段正式覆盖 62 个测试，格式/lint 的文件清单也包含 F 测试；提交包阶段仍只运行 29 个官方测试。
 
-## P2 测试（project2 分支）
+## P2 测试
+
+在仓库根目录运行 `bash p2_test.sh`。脚本使用 CMake 构建 P2 测试，再由 CTest 串行运行。默认构建目录为 `build`，也可以用 `bash p2_test.sh build-p2` 指定目录。
+
+以下是在 WSL 中使用 GCC 13.3、CMake 3.28 和 Ninja 的 ASan/UBSan 复验命令。两项 GCC 告警选项用于兼容仓库已有的 `fmt` 和时间格式化代码。
 
 ```bash
-cd build
-make b_plus_tree_insert_test b_plus_tree_delete_test b_plus_tree_concurrent_test -j$(nproc)
-./test/b_plus_tree_insert_test
-./test/b_plus_tree_delete_test
-./test/b_plus_tree_concurrent_test
+cmake -G Ninja -S . -B build-p2 -DCMAKE_BUILD_TYPE=Debug \
+  -DBUSTUB_SANITIZER=address,undefined -DCMAKE_EXE_LINKER_FLAGS=-no-pie \
+  '-DCMAKE_CXX_FLAGS=-Wno-dangling-reference -Wno-format-truncation'
+bash p2_test.sh build-p2
 ```
 
-已验证：insert 3/3、delete 2/2、concurrent 5/5 全部通过（基于 `main` 的 P1 实现）。
-
-> 本机 WSL 的 ASan 与内核 6.18 存在 ASLR 兼容问题，直接运行任意测试有约 20~40% 概率随机 segfault
-> （与作业无关的 `type_test` 也会崩）。用 `setarch x86_64 -R ./test/xxx_test` 运行可稳定。
-> 另：`build_support/*.py` 若为 CRLF 行尾，`make format` 会报 `python3\r: No such file`，需转成 LF。
 ## 格式和检查
+
+`build_support/*.py` 采用 LF 行尾。若 `make format` 报 `python3\r: No such file`，先检查这些脚本的行尾。
 
 ```bash
 cmake --build build --target check-format check-lint

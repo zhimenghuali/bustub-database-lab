@@ -13,6 +13,7 @@
 #include <sstream>
 
 #include "common/exception.h"
+#include "common/macros.h"
 #include "common/rid.h"
 #include "storage/page/b_plus_tree_internal_page.h"
 
@@ -109,16 +110,29 @@ void B_PLUS_TREE_INTERNAL_PAGE_TYPE::RemoveAt(int index) {
 }
 
 INDEX_TEMPLATE_ARGUMENTS
-void B_PLUS_TREE_INTERNAL_PAGE_TYPE::MoveHalfTo(B_PLUS_TREE_INTERNAL_PAGE_TYPE *recipient) {
-  int size = GetSize();
-  int mid = size / 2;
-  int moved = size - mid;
+auto B_PLUS_TREE_INTERNAL_PAGE_TYPE::SplitAndInsert(const ValueType &old_value, const KeyType &new_key,
+                                                     const ValueType &new_value,
+                                                     B_PLUS_TREE_INTERNAL_PAGE_TYPE *recipient) -> KeyType {
+  const int insert_index = ValueIndex(old_value) + 1;
+  BUSTUB_ASSERT(insert_index > 0, "the split child must be in its parent");
+  const int total_size = GetSize() + 1;
+  const int left_size = total_size / 2;
+  const MappingType entry{new_key, new_value};
 
-  for (int i = 0; i < moved; i++) {
-    recipient->array_[i] = array_[mid + i];
+  // 先拷贝合并序列的右半段，再移动左半段；满页没有额外的物理槽。
+  for (int i = left_size; i < total_size; ++i) {
+    const int source_index = i > insert_index ? i - 1 : i;
+    recipient->array_[i - left_size] = i == insert_index ? entry : array_[source_index];
   }
-  recipient->SetSize(moved);
-  SetSize(mid);
+  if (insert_index < left_size) {
+    for (int i = left_size - 1; i > insert_index; --i) {
+      array_[i] = array_[i - 1];
+    }
+    array_[insert_index] = entry;
+  }
+  SetSize(left_size);
+  recipient->SetSize(total_size - left_size);
+  return recipient->KeyAt(0);
 }
 
 INDEX_TEMPLATE_ARGUMENTS

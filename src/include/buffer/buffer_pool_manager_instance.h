@@ -52,6 +52,9 @@ class BufferPoolManagerInstance : public BufferPoolManager {
   /** @brief Return the pointer to all the pages in the buffer pool. */
   auto GetPages() -> Page * { return pages_; }
 
+  // 恢复已有页的数据镜像，无需分配缓冲帧。调用方不得持有目标页 latch。
+  void RestorePageImage(page_id_t page_id, const char *image);
+
  protected:
   /**
    * TODO(P1): Add implementation

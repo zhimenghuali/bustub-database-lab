@@ -22,6 +22,8 @@
 
 namespace bustub {
 
+class BPlusTreeUndoLog;
+
 #define BPLUSTREE_TYPE BPlusTree<KeyType, ValueType, KeyComparator>
 
 /**
@@ -46,19 +48,19 @@ class BPlusTree {
   // Returns true if this B+ tree has no keys and values.
   auto IsEmpty() const -> bool;
 
-  // Insert a key-value pair into this B+ tree.
+  // 插入成功返回 true；重复键或修改前资源不足返回 false，修改中取页失败则回滚并抛出异常。
   auto Insert(const KeyType &key, const ValueType &value, Transaction *transaction = nullptr) -> bool;
 
-  // Remove a key and its value from this B+ tree.
+  // 删除叶项；取页或重平衡资源不足时回滚并抛出 OUT_OF_MEMORY。
   void Remove(const KeyType &key, Transaction *transaction = nullptr);
 
-  // return the value associated with a given key
+  // 查询不存在或空树返回 false，无法获取页时抛出 OUT_OF_MEMORY。
   auto GetValue(const KeyType &key, std::vector<ValueType> *result, Transaction *transaction = nullptr) -> bool;
 
   // return the page id of the root node
   auto GetRootPageId() -> page_id_t;
 
-  // index iterator
+  // 范围扫描及其迭代器存活期间要求调用方排除并发写入；取页失败抛出 OUT_OF_MEMORY。
   auto Begin() -> INDEXITERATOR_TYPE;
   auto Begin(const KeyType &key) -> INDEXITERATOR_TYPE;
   auto End() -> INDEXITERATOR_TYPE;
@@ -78,38 +80,47 @@ class BPlusTree {
  private:
   enum class Operation { READ, INSERT, DELETE };
 
-  void UpdateRootPageId(int insert_record = 0);
+  void UpdateRootPageId(Page *header_page);
 
-  /** Descend to the leaf that should hold `key`, latching pages with crabbing. */
-  auto FindLeafPage(const KeyType &key, Operation op, Transaction *transaction, bool left_most = false) -> Page *;
-  /** Recompute the smallest key contained in the subtree rooted at `page_id`. */
-  auto GetMinKeyOfSubtree(page_id_t page_id) -> KeyType;
+  /** 叶页达到容量时分裂，内部页超过容量时分裂。 */
+  auto NeedsSplitOnInsert(const BPlusTreePage *node) const -> bool;
+
+  /** 通过 latch crabbing 找到叶页，安全后释放祖先页和根 latch。 */
+  auto FindLeafPage(const KeyType &key, Operation op, Transaction *transaction, std::unique_lock<std::mutex> &root_lock)
+      -> Page *;
   /** Release every latch held through `transaction`'s page set and unpin the pages. */
-  void UnlockAndUnpinAll(Transaction *transaction, Operation op);
+  void UnlockAndUnpinAll(Transaction *transaction, Operation op, bool is_dirty = true);
   /** Find an already latched page in the transaction's page set. */
   auto FindLatchedPage(Transaction *transaction, page_id_t page_id) -> Page *;
+  struct SplitPage {
+    page_id_t id;
+    Page *page;
+  };
   /** Propagate a split to the parent chain. */
-  void InsertIntoParent(BPlusTreePage *old_node, const KeyType &key, BPlusTreePage *new_node, Transaction *transaction);
-  /** Rebalance `node` after a deletion. */
-  void CoalesceOrRedistribute(Page *node_page, BPlusTreePage *node, Transaction *transaction);
-  void Coalesce(Page *left_page, BPlusTreePage *left, Page *right_page, BPlusTreePage *right, InternalPage *parent,
-                int right_index, Transaction *transaction);
-  void Redistribute(Page *left_page, BPlusTreePage *left, Page *right_page, BPlusTreePage *right, InternalPage *parent,
-                    int right_index);
-  /** Handle root shrink/emptying. */
-  void AdjustRoot(Page *root_page, BPlusTreePage *root, Transaction *transaction);
-  /** Reset the separating key at `index` of `parent` from its right subtree. */
-  void FixParentKey(InternalPage *parent, int index);
-  /** Replace `node`'s parent id with `parent_id`. */
-  void SetParent(BPlusTreePage *node, page_id_t parent_id, Transaction *transaction);
+  auto InsertIntoParent(Page *old_page, const KeyType &key, Transaction *transaction,
+                        typename std::vector<SplitPage>::iterator right_page, Page *header_page,
+                        BPlusTreeUndoLog &undo) -> bool;
+  /** 释放 latch 链末尾已处理的写页。 */
+  void ReleaseWritePage(Transaction *transaction);
+  /** 返回 false 时由调用方恢复整个删除路径。 */
+  auto CoalesceOrRedistribute(BPlusTreePage *node, Transaction *transaction, BPlusTreeUndoLog &undo) -> bool;
+  auto Coalesce(BPlusTreePage *left, BPlusTreePage *right, InternalPage *parent, int right_index,
+                Transaction *transaction, BPlusTreeUndoLog &undo) -> bool;
+  auto Redistribute(BPlusTreePage *left, BPlusTreePage *right, InternalPage *parent, int right_index,
+                    bool borrow_from_left, Transaction *transaction, BPlusTreeUndoLog &undo) -> bool;
+  /** 收缩根页，失败时保留原根。 */
+  auto AdjustRoot(BPlusTreePage *root, Transaction *transaction) -> bool;
+  /** Replace the parent id of a child page; false if the child page cannot be fetched. */
+  auto SetParent(page_id_t child_id, page_id_t parent_id, Transaction *transaction, BPlusTreeUndoLog *undo = nullptr)
+      -> bool;
 
   /* Debug Routines for FREE!! */
   void ToGraph(BPlusTreePage *page, BufferPoolManager *bpm, std::ofstream &out) const;
 
   void ToString(BPlusTreePage *page, BufferPoolManager *bpm) const;
 
-  /** Protects root_page_id_ updates. */
-  std::mutex root_latch_;
+  /** 保护根 ID 和根页 latch 的交接。 */
+  mutable std::mutex root_latch_;
 
   // member variable
   std::string index_name_;

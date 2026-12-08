@@ -55,8 +55,9 @@ class BPlusTreeInternalPage : public BPlusTreePage {
   auto InsertNodeAfter(const ValueType &old_value, const KeyType &new_key, const ValueType &new_value) -> int;
   void RemoveAt(int index);
 
-  /** Move the upper half of this page's entries into `recipient`. */
-  void MoveHalfTo(BPlusTreeInternalPage *recipient);
+  /** 分裂满页并插入一条下层分隔项，返回要上推的分隔键。 */
+  auto SplitAndInsert(const ValueType &old_value, const KeyType &new_key, const ValueType &new_value,
+                      BPlusTreeInternalPage *recipient) -> KeyType;
   /** Move every entry into `recipient`; `middle_key` becomes the key of recipient's first entry. */
   void MoveAllTo(BPlusTreeInternalPage *recipient, const KeyType &middle_key);
   /** Move this page's first child to the end of `recipient`, pushing `middle_key` up. */

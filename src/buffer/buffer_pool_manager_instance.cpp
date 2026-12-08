@@ -12,6 +12,8 @@
 
 #include "buffer/buffer_pool_manager_instance.h"
 
+#include <cstring>
+
 #include "common/exception.h"
 #include "common/macros.h"
 
@@ -101,6 +103,27 @@ auto BufferPoolManagerInstance::FetchPgImp(page_id_t page_id) -> Page * {
   replacer_->RecordAccess(frame_id);
   replacer_->SetEvictable(frame_id, false);
   return &page;
+}
+
+void BufferPoolManagerInstance::RestorePageImage(page_id_t page_id, const char *image) {
+  Page *page;
+  {
+    std::scoped_lock<std::mutex> lock(latch_);
+    frame_id_t frame_id;
+    if (!page_table_->Find(page_id, frame_id)) {
+      // 持有页表 latch 写回不在池中的页，避免并发 Fetch 先读到旧镜像。
+      disk_manager_->WritePage(page_id, image);
+      return;
+    }
+    page = &pages_[frame_id];
+    ++page->pin_count_;
+    replacer_->SetEvictable(frame_id, false);
+  }
+  // 等待页 latch 前先释放缓冲池 latch，持页线程仍能解除 pin。
+  page->WLatch();
+  std::memcpy(page->GetData(), image, BUSTUB_PAGE_SIZE);
+  page->WUnlatch();
+  UnpinPage(page_id, true);
 }
 
 auto BufferPoolManagerInstance::UnpinPgImp(page_id_t page_id, bool is_dirty) -> bool {
