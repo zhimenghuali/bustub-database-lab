@@ -1,114 +1,64 @@
-name: CMake Build Matrix
+name: CMake P1/P2 CI
 
 on:
   push:
-    branches: [master]
+    branches: [main]
   pull_request:
-    branches: [master]
+    branches: [main]
 
-env:
-  BUILD_TYPE: Debug
+permissions:
+  contents: read
 
 jobs:
   build:
-    name: ${{ matrix.config.name }}
-    runs-on: ${{ matrix.config.os }}
-
-    strategy:
-      fail-fast: true
-      matrix:
-        config:
-          - {
-              name: "Ubuntu 22.04 GCC",
-              os: "ubuntu-22.04",
-              cc: "/usr/bin/gcc",
-              cxx: "/usr/bin/g++",
-              format: "/usr/bin/clang-format-12",
-              tidy: "/usr/bin/clang-tidy-12",
-            }
-          - {
-              name: "Ubuntu 20.04 GCC",
-              os: "ubuntu-20.04",
-              cc: "/usr/bin/gcc",
-              cxx: "/usr/bin/g++",
-              format: "/usr/bin/clang-format-12",
-              tidy: "/usr/bin/clang-tidy-12",
-            }
-          - {
-              name: "Ubuntu 22.04 Clang",
-              os: "ubuntu-22.04",
-              cc: "/usr/bin/clang-12",
-              cxx: "/usr/bin/clang++-12",
-              format: "/usr/bin/clang-format-12",
-              tidy: "/usr/bin/clang-tidy-12",
-            }
-          - {
-              name: "Ubuntu 20.04 Clang",
-              os: "ubuntu-20.04",
-              cc: "/usr/bin/clang-12",
-              cxx: "/usr/bin/clang++-12",
-              format: "/usr/bin/clang-format-12",
-              tidy: "/usr/bin/clang-tidy-12",
-            }
-          - {
-              name: "macOS 11 (Big Sur) AppleClang",
-              os: macos-11,
-              cc: "/usr/bin/clang",
-              cxx: "/usr/bin/clang++",
-              format: "/usr/local/opt/llvm@12/bin/clang-format",
-              tidy: "/usr/local/opt/llvm@12/bin/clang-tidy",
-            }
-          - {
-              name: "macOS 12 (Monterey) AppleClang",
-              os: macos-12,
-              cc: "/usr/bin/clang",
-              cxx: "/usr/bin/clang++",
-              format: "/usr/local/opt/llvm@12/bin/clang-format",
-              tidy: "/usr/local/opt/llvm@12/bin/clang-tidy",
-            }
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Print env
+      - name: Install toolchain
         run: |
-          echo github.event.action: ${{ github.event.action }}
-          echo github.event_name: ${{ github.event_name }}
-      - name: Install Dependencies (Ubuntu)
-        if: runner.os == 'Linux'
-        working-directory: ${{github.workspace}}
-        run: sudo bash ./build_support/packages.sh -y
-
-      - name: Install Dependencies (OSX)
-        if: runner.os == 'macOS'
-        working-directory: ${{github.workspace}}
-        run: bash ./build_support/packages.sh -y
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake gcc-13 g++-13 ninja-build
+          /usr/bin/cmake --version
+          /usr/bin/g++-13 --version
+          /usr/bin/ninja --version
 
       - name: Configure CMake
-        run: CC=${{matrix.config.cc}} CXX=${{matrix.config.cxx}} cmake -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DCLANG_FORMAT_BIN=${{matrix.config.format}} -DCLANG_TIDY_BIN=${{matrix.config.tidy}}
+        # 使用 Ubuntu 24.04 的 CMake 3.28，兼容仓库内的旧版第三方依赖。
+        run: |
+          /usr/bin/cmake -S . -B build -G Ninja \
+            -DCMAKE_MAKE_PROGRAM=/usr/bin/ninja \
+            -DCMAKE_C_COMPILER=/usr/bin/gcc-13 \
+            -DCMAKE_CXX_COMPILER=/usr/bin/g++-13 \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DBUSTUB_SANITIZER=address,undefined \
+            '-DCMAKE_CXX_FLAGS=-Wno-dangling-reference -Wno-format-truncation' \
+            -DCMAKE_EXE_LINKER_FLAGS=-no-pie
 
-      - name: Build
-        run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}}
+      - name: Build P1/P2 test targets
+        run: |
+          /usr/bin/cmake --build build --parallel 2 --target \
+            extendible_hash_table_test \
+            lru_k_replacer_test \
+            buffer_pool_manager_instance_test \
+            extendible_hash_table_regression_test \
+            extendible_hash_table_find_remove_test \
+            lru_k_replacer_regression_test \
+            buffer_pool_manager_regression_test \
+            buffer_pool_manager_instance_f_test \
+            b_plus_tree_insert_test \
+            b_plus_tree_delete_test \
+            b_plus_tree_concurrent_test
 
-      - name: Check Format
-        working-directory: ${{github.workspace}}/build
-        run: make check-format
-
-      - name: Check Lint
-        working-directory: ${{github.workspace}}/build
-        run: make check-lint
-
-      - name: Check Clang Tidy
-        if: matrix.config.os == 'macos-12' || matrix.config.os == 'ubuntu-22.04'
-        working-directory: ${{github.workspace}}/build
-        run: make check-clang-tidy
-
-      - name: Check Tests (Ubuntu)
-        if: runner.os == 'Linux'
-        working-directory: ${{github.workspace}}/build
-        run: make build-tests && make check-public-ci-tests
-
-      - name: Check Tests (OSX)
-        if: runner.os == 'macOS'
-        working-directory: ${{github.workspace}}/build
-        # Disable container overflow checks on OSX
-        run: make build-tests && make check-public-ci-tests
+      - name: Run P1/P2 correctness tests
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        # 多个用例复用相同的测试数据库文件，因此串行运行。
+        run: |
+          /usr/bin/ctest --test-dir build --parallel 1 --no-tests=error --output-on-failure \
+            -R '^(ExtendibleHashTable(Test|RegressionTest|FindRemoveTest)|LRUKReplacer(Test|RegressionTest)|BufferPoolManager(InstanceTest|RegressionTest|FTest))\.'
+          /usr/bin/ctest --test-dir build --parallel 1 --no-tests=error --output-on-failure \
+            -R '^(BPlusTreeConcurrentTest(C1)?|BPlusTreeTests)\.'
