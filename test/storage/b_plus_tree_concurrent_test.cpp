@@ -13,10 +13,12 @@
 #include <chrono>  // NOLINT
 #include <cstdio>
 #include <functional>
+#include <future>  // NOLINT
 #include <thread>  // NOLINT
 
 #include "buffer/buffer_pool_manager_instance.h"
 #include "gtest/gtest.h"
+#include "storage/disk/disk_manager_memory.h"
 #include "storage/index/b_plus_tree.h"
 #include "test_util.h"  // NOLINT
 
@@ -331,6 +333,62 @@ TEST(BPlusTreeConcurrentTest, MixTest) {
   delete bpm;
   remove("test.db");
   remove("test.log");
+}
+
+namespace {
+class PausingBufferPoolManager : public BufferPoolManagerInstance {
+ public:
+  explicit PausingBufferPoolManager(DiskManager *disk) : BufferPoolManagerInstance(8, disk) {}
+
+  page_id_t pause_page_id_{INVALID_PAGE_ID};
+  std::promise<void> fetched_;
+  std::promise<void> resume_;
+
+ protected:
+  auto FetchPgImp(page_id_t page_id) -> Page * override {
+    Page *page = BufferPoolManagerInstance::FetchPgImp(page_id);
+    if (page_id == pause_page_id_) {
+      pause_page_id_ = INVALID_PAGE_ID;
+      fetched_.set_value();
+      resume_.get_future().wait();
+    }
+    return page;
+  }
+};
+}  // namespace
+
+TEST(BPlusTreeConcurrentTest, InsertSurvivesConcurrentRemovalOfLastKey) {
+  auto key_schema = ParseCreateStatement("a bigint");
+  GenericComparator<8> comparator(key_schema.get());
+  DiskManagerUnlimitedMemory disk;
+  PausingBufferPoolManager bpm(&disk);
+  BPlusTree<GenericKey<8>, RID, GenericComparator<8>> tree("concurrent_pk", &bpm, comparator, 4, 4);
+  page_id_t header_id;
+  ASSERT_NE(bpm.NewPage(&header_id), nullptr);
+  GenericKey<8> old_key;
+  GenericKey<8> new_key;
+  old_key.SetFromInteger(1);
+  new_key.SetFromInteger(2);
+  ASSERT_TRUE(tree.Insert(old_key, RID(0, 1)));
+  bpm.pause_page_id_ = tree.GetRootPageId();
+
+  auto fetched = bpm.fetched_.get_future();
+  auto insert = std::async(std::launch::async, [&] { return tree.Insert(new_key, RID(0, 2)); });
+  fetched.wait();
+  auto remove = std::async(std::launch::async, [&] { tree.Remove(old_key); });
+  // 给旧实现机会清空已经被插入线程 pin 的根，随后放行插入。
+  // 若删除在等待根 latch，则放行后两步也应产生同一棵树。
+  remove.wait_for(std::chrono::seconds(1));
+  bpm.resume_.set_value();
+  EXPECT_TRUE(insert.get());
+  remove.get();
+
+  std::vector<RID> result;
+  EXPECT_FALSE(tree.GetValue(old_key, &result));
+  EXPECT_TRUE(tree.GetValue(new_key, &result));
+  EXPECT_EQ(result, std::vector<RID>{RID(0, 2)});
+  EXPECT_FALSE(tree.IsEmpty());
+  EXPECT_TRUE(bpm.UnpinPage(header_id, true));
 }
 
 }  // namespace bustub

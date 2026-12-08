@@ -42,14 +42,14 @@ void BPlusTreePage::SetMaxSize(int size) { max_size_ = size; }
 
 /*
  * Helper method to get min page size
- * Generally, min page size == max page size / 2
+ * 叶页在达到容量时分裂，内部页则允许用满逻辑容量。
  */
 auto BPlusTreePage::GetMinSize() const -> int {
   if (IsRootPage()) {
     // A root leaf only needs one entry; a root internal page needs at least two children.
     return IsLeafPage() ? 1 : 2;
   }
-  return max_size_ / 2;
+  return IsLeafPage() ? max_size_ / 2 : (max_size_ + 1) / 2;
 }
 
 /*

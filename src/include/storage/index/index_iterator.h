@@ -23,10 +23,14 @@ namespace bustub {
 INDEX_TEMPLATE_ARGUMENTS
 class IndexIterator {
  public:
-  // you may define your own constructor based on your member variables
   IndexIterator();
+  // 接管调用方已经持有的页 pin。
   IndexIterator(BufferPoolManager *bpm, Page *page, int index);
-  ~IndexIterator();  // NOLINT
+  IndexIterator(const IndexIterator &other);
+  IndexIterator(IndexIterator &&other) noexcept;
+  auto operator=(const IndexIterator &other) -> IndexIterator &;
+  auto operator=(IndexIterator &&other) noexcept -> IndexIterator &;
+  ~IndexIterator();
 
   auto IsEnd() -> bool;
 
@@ -35,14 +39,22 @@ class IndexIterator {
   auto operator++() -> IndexIterator &;
 
   auto operator==(const IndexIterator &itr) const -> bool {
-    return page_ == itr.page_ && (page_ == nullptr || index_ == itr.index_);
+    if (page_id_ == INVALID_PAGE_ID) {
+      return itr.page_id_ == INVALID_PAGE_ID;
+    }
+    return bpm_ == itr.bpm_ && page_id_ == itr.page_id_ && index_ == itr.index_;
   }
 
   auto operator!=(const IndexIterator &itr) const -> bool { return !(*this == itr); }
 
  private:
+  auto GetPage() -> Page *;
+  void ReleasePage();
+
   BufferPoolManager *bpm_{nullptr};
   Page *page_{nullptr};
+  // 取页失败后保留逻辑位置，后续访问可以重新 pin 当前页。
+  page_id_t page_id_{INVALID_PAGE_ID};
   int index_{0};
 };
 

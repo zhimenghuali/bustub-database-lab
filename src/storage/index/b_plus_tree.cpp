@@ -1,8 +1,14 @@
 #include <algorithm>
+#include <array>
+#include <cstring>
+#include <deque>
 #include <iostream>
 #include <memory>
+#include <new>
 #include <string>
+#include <vector>
 
+#include "buffer/buffer_pool_manager_instance.h"
 #include "common/exception.h"
 #include "common/logger.h"
 #include "common/macros.h"
@@ -11,6 +17,68 @@
 #include "storage/page/header_page.h"
 
 namespace bustub {
+
+class BPlusTreeUndoLog {
+ public:
+  explicit BPlusTreeUndoLog(BufferPoolManager *buffer) : buffer_(dynamic_cast<BufferPoolManagerInstance *>(buffer)) {}
+
+  auto Reserve(size_t count, bool restores_unpinned_pages) -> bool {
+    if (restores_unpinned_pages && buffer_ == nullptr) {
+      return false;
+    }
+    try {
+      images_.reserve(count);
+    } catch (const std::bad_alloc &) {
+      return false;
+    }
+    return true;
+  }
+
+  void Remember(Page *page) {
+    BUSTUB_ASSERT(images_.size() < images_.capacity(), "page images must be reserved before editing the tree");
+    images_.emplace_back(page);
+  }
+
+  void Restore(const std::deque<Page *> &latched_pages) const {
+    // 上层页的写 latch 继续保护修改范围。按倒序恢复，兼容同一页被修改多次。
+    for (auto image = images_.rbegin(); image != images_.rend(); ++image) {
+      auto latched = std::find_if(latched_pages.begin(), latched_pages.end(),
+                                  [&image](Page *page) { return page->GetPageId() == image->id; });
+      if (latched != latched_pages.end()) {
+        std::memcpy((*latched)->GetData(), image->data.data(), BUSTUB_PAGE_SIZE);
+      } else {
+        BUSTUB_ASSERT(buffer_ != nullptr, "restoring an unpinned page requires buffer pool support");
+        buffer_->RestorePageImage(image->id, image->data.data());
+      }
+    }
+  }
+
+ private:
+  struct PageImage {
+    explicit PageImage(Page *page) : id(page->GetPageId()) {
+      std::memcpy(data.data(), page->GetData(), BUSTUB_PAGE_SIZE);
+    }
+    page_id_t id;
+    std::array<char, BUSTUB_PAGE_SIZE> data;
+  };
+
+  BufferPoolManagerInstance *buffer_;
+  std::vector<PageImage> images_;
+};
+
+namespace {
+auto FetchScanPage(BufferPoolManager *buffer, page_id_t page_id) -> Page * {
+  if (page_id < 0) {
+    throw Exception("B+ tree scan encountered an invalid page id");
+  }
+  Page *page = buffer->FetchPage(page_id);
+  if (page == nullptr) {
+    throw Exception(ExceptionType::OUT_OF_MEMORY, "B+ tree scan could not fetch a page");
+  }
+  return page;
+}
+}  // namespace
+
 INDEX_TEMPLATE_ARGUMENTS
 BPLUSTREE_TYPE::BPlusTree(std::string name, BufferPoolManager *buffer_pool_manager, const KeyComparator &comparator,
                           int leaf_max_size, int internal_max_size)
@@ -25,7 +93,10 @@ BPLUSTREE_TYPE::BPlusTree(std::string name, BufferPoolManager *buffer_pool_manag
  * Helper function to decide whether current b+tree is empty
  */
 INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::IsEmpty() const -> bool { return root_page_id_ == INVALID_PAGE_ID; }
+auto BPLUSTREE_TYPE::IsEmpty() const -> bool {
+  std::scoped_lock<std::mutex> lock(root_latch_);
+  return root_page_id_ == INVALID_PAGE_ID;
+}
 
 /*****************************************************************************
  * SEARCH
@@ -37,10 +108,6 @@ auto BPLUSTREE_TYPE::IsEmpty() const -> bool { return root_page_id_ == INVALID_P
  */
 INDEX_TEMPLATE_ARGUMENTS
 auto BPLUSTREE_TYPE::GetValue(const KeyType &key, std::vector<ValueType> *result, Transaction *transaction) -> bool {
-  if (IsEmpty()) {
-    return false;
-  }
-
   std::unique_ptr<Transaction> local_txn;
   Transaction *txn = transaction;
   if (txn == nullptr) {
@@ -48,9 +115,14 @@ auto BPLUSTREE_TYPE::GetValue(const KeyType &key, std::vector<ValueType> *result
     txn = local_txn.get();
   }
 
-  Page *leaf_page = FindLeafPage(key, Operation::READ, txn);
+  std::unique_lock<std::mutex> root_lock(root_latch_);
+  const bool has_root = root_page_id_ != INVALID_PAGE_ID;
+  Page *leaf_page = FindLeafPage(key, Operation::READ, txn, root_lock);
   if (leaf_page == nullptr) {
     UnlockAndUnpinAll(txn, Operation::READ);
+    if (has_root) {
+      throw Exception(ExceptionType::OUT_OF_MEMORY, "B+ tree lookup could not fetch a page");
+    }
     return false;
   }
 
@@ -68,12 +140,16 @@ auto BPLUSTREE_TYPE::GetValue(const KeyType &key, std::vector<ValueType> *result
 /*****************************************************************************
  * INSERTION
  *****************************************************************************/
+INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::NeedsSplitOnInsert(const BPlusTreePage *node) const -> bool {
+  return node->GetSize() + (node->IsLeafPage() ? 1 : 0) >= node->GetMaxSize();
+}
+
 /*
  * Insert constant key & value pair into b+ tree
  * if current tree is empty, start new tree, update root page id and insert
  * entry, otherwise insert into leaf page.
- * @return: since we only support unique key, if user try to insert duplicate
- * keys return false, otherwise return true.
+ * @return: true if inserted, false for a duplicate or unavailable pages before modifying the tree.
  */
 INDEX_TEMPLATE_ARGUMENTS
 auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value, Transaction *transaction) -> bool {
@@ -84,26 +160,29 @@ auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value, Transact
     txn = local_txn.get();
   }
 
-  // Empty tree: create the root leaf.
-  {
-    std::scoped_lock<std::mutex> lock(root_latch_);
-    if (root_page_id_ == INVALID_PAGE_ID) {
-      page_id_t root_id;
-      Page *root_page = buffer_pool_manager_->NewPage(&root_id);
-      if (root_page == nullptr) {
-        return false;
-      }
-      auto *leaf = reinterpret_cast<LeafPage *>(root_page->GetData());
-      leaf->Init(root_id, INVALID_PAGE_ID, leaf_max_size_);
-      leaf->Insert(key, value, comparator_);
-      root_page_id_ = root_id;
-      UpdateRootPageId(1);
-      buffer_pool_manager_->UnpinPage(root_id, true);
-      return true;
+  std::unique_lock<std::mutex> root_lock(root_latch_);
+  if (root_page_id_ == INVALID_PAGE_ID) {
+    Page *header_page = buffer_pool_manager_->FetchPage(HEADER_PAGE_ID);
+    if (header_page == nullptr) {
+      return false;
     }
+    page_id_t root_id = INVALID_PAGE_ID;
+    Page *root_page = buffer_pool_manager_->NewPage(&root_id);
+    if (root_page == nullptr) {
+      buffer_pool_manager_->UnpinPage(HEADER_PAGE_ID, false);
+      return false;
+    }
+    auto *leaf = reinterpret_cast<LeafPage *>(root_page->GetData());
+    leaf->Init(root_id, INVALID_PAGE_ID, leaf_max_size_);
+    leaf->Insert(key, value, comparator_);
+    root_page_id_ = root_id;
+    UpdateRootPageId(header_page);
+    buffer_pool_manager_->UnpinPage(HEADER_PAGE_ID, true);
+    buffer_pool_manager_->UnpinPage(root_id, true);
+    return true;
   }
 
-  Page *leaf_page = FindLeafPage(key, Operation::INSERT, txn);
+  Page *leaf_page = FindLeafPage(key, Operation::INSERT, txn, root_lock);
   if (leaf_page == nullptr) {
     UnlockAndUnpinAll(txn, Operation::INSERT);
     return false;
@@ -115,61 +194,102 @@ auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value, Transact
     return false;
   }
 
-  // Fast path: there is room in the leaf. If this insertion fills the leaf, it
-  // must be split right away (a page splits as soon as size reaches max_size).
-  if (leaf->GetSize() < leaf->GetMaxSize()) {
-    bool ok = leaf->Insert(key, value, comparator_);
-    if (ok && leaf->GetSize() == leaf->GetMaxSize()) {
-      page_id_t filled_leaf_id;
-      Page *filled_page = buffer_pool_manager_->NewPage(&filled_leaf_id);
-      if (filled_page == nullptr) {
-        UnlockAndUnpinAll(txn, Operation::INSERT);
-        return ok;
-      }
-      auto *filled_leaf = reinterpret_cast<LeafPage *>(filled_page->GetData());
-      filled_leaf->Init(filled_leaf_id, leaf->GetParentPageId(), leaf_max_size_);
-
-      leaf->MoveHalfTo(filled_leaf);
-      filled_leaf->SetNextPageId(leaf->GetNextPageId());
-      leaf->SetNextPageId(filled_leaf_id);
-
-      KeyType up_key = filled_leaf->KeyAt(0);
-      InsertIntoParent(leaf, up_key, filled_leaf, txn);
-      buffer_pool_manager_->UnpinPage(filled_leaf_id, true);
-    }
+  if (!NeedsSplitOnInsert(leaf)) {
+    const bool inserted = leaf->Insert(key, value, comparator_);
     UnlockAndUnpinAll(txn, Operation::INSERT);
-    return ok;
+    return inserted;
   }
 
-  // The leaf is already full (only reachable through a concurrent split): split
-  // it first, then insert into whichever half owns the key.
-  page_id_t new_leaf_id;
-  Page *new_leaf_page = buffer_pool_manager_->NewPage(&new_leaf_id);
-  if (new_leaf_page == nullptr) {
+  // 沿持有的 latch 链预留分裂所需的新页，分配失败时原树仍完整。
+  size_t pages_needed = 0;
+  bool grows_root = false;
+  const auto &path = *txn->GetPageSet();
+  for (auto it = path.rbegin(); it != path.rend(); ++it) {
+    const auto *node = reinterpret_cast<const BPlusTreePage *>((*it)->GetData());
+    if (!NeedsSplitOnInsert(node)) {
+      break;
+    }
+    ++pages_needed;
+    if (node->IsRootPage()) {
+      ++pages_needed;
+      grows_root = true;
+    }
+  }
+  // 每次内部页分裂会修改原页及至多半页孩子，预先为回滚保留镜像空间。
+  const size_t internal_splits = pages_needed - (grows_root ? 2 : 1);
+  BPlusTreeUndoLog undo(buffer_pool_manager_);
+  if (internal_splits != 0 && !undo.Reserve(1 + internal_splits * (1 + internal_max_size_ / 2 + 1), true)) {
     UnlockAndUnpinAll(txn, Operation::INSERT);
     return false;
   }
+  std::vector<SplitPage> split_pages;
+  try {
+    split_pages.reserve(pages_needed);
+  } catch (const std::bad_alloc &) {
+    UnlockAndUnpinAll(txn, Operation::INSERT);
+    return false;
+  }
+  Page *header_page = grows_root ? buffer_pool_manager_->FetchPage(HEADER_PAGE_ID) : nullptr;
+  if (grows_root && header_page == nullptr) {
+    UnlockAndUnpinAll(txn, Operation::INSERT);
+    return false;
+  }
+  for (size_t i = 0; i < pages_needed; ++i) {
+    page_id_t page_id = INVALID_PAGE_ID;
+    Page *page = buffer_pool_manager_->NewPage(&page_id);
+    if (page == nullptr) {
+      for (const auto &reserved : split_pages) {
+        buffer_pool_manager_->UnpinPage(reserved.id, false);
+        buffer_pool_manager_->DeletePage(reserved.id);
+      }
+      if (header_page != nullptr) {
+        buffer_pool_manager_->UnpinPage(HEADER_PAGE_ID, false);
+      }
+      UnlockAndUnpinAll(txn, Operation::INSERT);
+      return false;
+    }
+    split_pages.push_back({page_id, page});
+  }
+
+  if (internal_splits != 0) {
+    undo.Remember(leaf_page);
+  }
+  const bool already_full = leaf->GetSize() == leaf->GetMaxSize();
+  if (!already_full) {
+    leaf->Insert(key, value, comparator_);
+  }
+  Page *new_leaf_page = split_pages.front().page;
+  const auto new_leaf_id = new_leaf_page->GetPageId();
   auto *new_leaf = reinterpret_cast<LeafPage *>(new_leaf_page->GetData());
   new_leaf->Init(new_leaf_id, leaf->GetParentPageId(), leaf_max_size_);
-
   leaf->MoveHalfTo(new_leaf);
   new_leaf->SetNextPageId(leaf->GetNextPageId());
   leaf->SetNextPageId(new_leaf_id);
-
-  KeyType up_key = new_leaf->KeyAt(0);
-
-  bool ok;
-  if (comparator_(key, up_key) >= 0) {
-    ok = new_leaf->Insert(key, value, comparator_);
-  } else {
-    ok = leaf->Insert(key, value, comparator_);
+  const KeyType up_key = new_leaf->KeyAt(0);
+  if (already_full) {
+    auto *target = comparator_(key, up_key) < 0 ? leaf : new_leaf;
+    target->Insert(key, value, comparator_);
   }
-
-  InsertIntoParent(leaf, up_key, new_leaf, txn);
-
-  buffer_pool_manager_->UnpinPage(new_leaf_id, true);
+  const bool linked = InsertIntoParent(leaf_page, up_key, txn, split_pages.begin(), header_page, undo);
+  if (!linked) {
+    undo.Restore(path);
+  }
+  for (const auto &reserved : split_pages) {
+    if (reserved.page != nullptr) {
+      buffer_pool_manager_->UnpinPage(reserved.id, linked);
+    }
+    if (!linked) {
+      buffer_pool_manager_->DeletePage(reserved.id);
+    }
+  }
+  if (header_page != nullptr) {
+    buffer_pool_manager_->UnpinPage(HEADER_PAGE_ID, linked);
+  }
   UnlockAndUnpinAll(txn, Operation::INSERT);
-  return ok;
+  if (!linked) {
+    throw Exception(ExceptionType::OUT_OF_MEMORY, "B+ tree split could not update a moved child's parent");
+  }
+  return true;
 }
 
 /*****************************************************************************
@@ -184,10 +304,6 @@ auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value, Transact
  */
 INDEX_TEMPLATE_ARGUMENTS
 void BPLUSTREE_TYPE::Remove(const KeyType &key, Transaction *transaction) {
-  if (IsEmpty()) {
-    return;
-  }
-
   std::unique_ptr<Transaction> local_txn;
   Transaction *txn = transaction;
   if (txn == nullptr) {
@@ -195,9 +311,14 @@ void BPLUSTREE_TYPE::Remove(const KeyType &key, Transaction *transaction) {
     txn = local_txn.get();
   }
 
-  Page *leaf_page = FindLeafPage(key, Operation::DELETE, txn);
+  std::unique_lock<std::mutex> root_lock(root_latch_);
+  const bool has_root = root_page_id_ != INVALID_PAGE_ID;
+  Page *leaf_page = FindLeafPage(key, Operation::DELETE, txn, root_lock);
   if (leaf_page == nullptr) {
-    UnlockAndUnpinAll(txn, Operation::DELETE);
+    UnlockAndUnpinAll(txn, Operation::DELETE, false);
+    if (has_root) {
+      throw Exception(ExceptionType::OUT_OF_MEMORY, "B+ tree deletion could not fetch a page");
+    }
     return;
   }
 
@@ -208,12 +329,27 @@ void BPLUSTREE_TYPE::Remove(const KeyType &key, Transaction *transaction) {
     return;
   }
 
-  leaf->RemoveAt(index);
-
-  if (leaf->IsRootPage()) {
-    AdjustRoot(leaf_page, leaf, txn);
-  } else if (leaf->GetSize() < leaf->GetMinSize()) {
-    CoalesceOrRedistribute(leaf_page, leaf, txn);
+  if (leaf->GetSize() > leaf->GetMinSize()) {
+    leaf->RemoveAt(index);
+  } else {
+    const auto &path = *txn->GetPageSet();
+    const size_t levels = path.size();
+    const size_t internal_levels = levels > 2 ? levels - 2 : 0;
+    // 各层保存父页和两个兄弟页，内部合并还需保存被搬迁的孩子。
+    const size_t image_count = 1 + 3 * (levels - 1) + internal_levels * ((internal_max_size_ + 1) / 2);
+    BPlusTreeUndoLog undo(buffer_pool_manager_);
+    if (!undo.Reserve(image_count, internal_levels != 0)) {
+      UnlockAndUnpinAll(txn, Operation::DELETE, false);
+      throw Exception(ExceptionType::OUT_OF_MEMORY, "B+ tree deletion could not reserve rollback images");
+    }
+    undo.Remember(leaf_page);
+    leaf->RemoveAt(index);
+    if (!CoalesceOrRedistribute(leaf, txn, undo)) {
+      undo.Restore(path);
+      txn->GetDeletedPageSet()->clear();
+      UnlockAndUnpinAll(txn, Operation::DELETE);
+      throw Exception(ExceptionType::OUT_OF_MEMORY, "B+ tree deletion could not rebalance the tree");
+    }
   }
 
   UnlockAndUnpinAll(txn, Operation::DELETE);
@@ -235,19 +371,19 @@ void BPLUSTREE_TYPE::Remove(const KeyType &key, Transaction *transaction) {
  */
 INDEX_TEMPLATE_ARGUMENTS
 auto BPLUSTREE_TYPE::Begin() -> INDEXITERATOR_TYPE {
-  if (IsEmpty()) {
+  page_id_t page_id = GetRootPageId();
+  if (page_id == INVALID_PAGE_ID) {
     return INDEXITERATOR_TYPE();
   }
 
-  page_id_t page_id = root_page_id_;
-  Page *page = buffer_pool_manager_->FetchPage(page_id);
+  Page *page = FetchScanPage(buffer_pool_manager_, page_id);
   auto *node = reinterpret_cast<BPlusTreePage *>(page->GetData());
   while (!node->IsLeafPage()) {
     auto *internal = reinterpret_cast<InternalPage *>(node);
     page_id_t child_id = internal->ValueAt(0);
     buffer_pool_manager_->UnpinPage(page_id, false);
     page_id = child_id;
-    page = buffer_pool_manager_->FetchPage(page_id);
+    page = FetchScanPage(buffer_pool_manager_, page_id);
     node = reinterpret_cast<BPlusTreePage *>(page->GetData());
   }
 
@@ -261,19 +397,19 @@ auto BPLUSTREE_TYPE::Begin() -> INDEXITERATOR_TYPE {
  */
 INDEX_TEMPLATE_ARGUMENTS
 auto BPLUSTREE_TYPE::Begin(const KeyType &key) -> INDEXITERATOR_TYPE {
-  if (IsEmpty()) {
+  page_id_t page_id = GetRootPageId();
+  if (page_id == INVALID_PAGE_ID) {
     return INDEXITERATOR_TYPE();
   }
 
-  page_id_t page_id = root_page_id_;
-  Page *page = buffer_pool_manager_->FetchPage(page_id);
+  Page *page = FetchScanPage(buffer_pool_manager_, page_id);
   auto *node = reinterpret_cast<BPlusTreePage *>(page->GetData());
   while (!node->IsLeafPage()) {
     auto *internal = reinterpret_cast<InternalPage *>(node);
     page_id_t child_id = internal->Lookup(key, comparator_);
     buffer_pool_manager_->UnpinPage(page_id, false);
     page_id = child_id;
-    page = buffer_pool_manager_->FetchPage(page_id);
+    page = FetchScanPage(buffer_pool_manager_, page_id);
     node = reinterpret_cast<BPlusTreePage *>(page->GetData());
   }
 
@@ -285,7 +421,7 @@ auto BPLUSTREE_TYPE::Begin(const KeyType &key) -> INDEXITERATOR_TYPE {
     if (next_id == INVALID_PAGE_ID) {
       return INDEXITERATOR_TYPE();
     }
-    return INDEXITERATOR_TYPE(buffer_pool_manager_, buffer_pool_manager_->FetchPage(next_id), 0);
+    return INDEXITERATOR_TYPE(buffer_pool_manager_, FetchScanPage(buffer_pool_manager_, next_id), 0);
   }
 
   return INDEXITERATOR_TYPE(buffer_pool_manager_, page, index);
@@ -303,7 +439,10 @@ auto BPLUSTREE_TYPE::End() -> INDEXITERATOR_TYPE { return INDEXITERATOR_TYPE(); 
  * @return Page id of the root of this tree
  */
 INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::GetRootPageId() -> page_id_t { return root_page_id_; }
+auto BPLUSTREE_TYPE::GetRootPageId() -> page_id_t {
+  std::scoped_lock<std::mutex> lock(root_latch_);
+  return root_page_id_;
+}
 
 /*****************************************************************************
  * UTILITIES AND DEBUG
@@ -315,134 +454,67 @@ auto BPLUSTREE_TYPE::GetRootPageId() -> page_id_t { return root_page_id_; }
  * The caller is responsible for releasing them through UnlockAndUnpinAll().
  */
 INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::FindLeafPage(const KeyType &key, Operation op, Transaction *transaction, bool left_most)
-    -> Page * {
-  int retries = 0;
-  while (true) {
-    page_id_t root_id;
-    {
-      std::scoped_lock<std::mutex> lock(root_latch_);
-      root_id = root_page_id_;
-    }
-    if (root_id == INVALID_PAGE_ID) {
-      return nullptr;
-    }
-
-    Page *page = buffer_pool_manager_->FetchPage(root_id);
-    if (op == Operation::READ) {
-      page->RLatch();
-    } else {
-      page->WLatch();
-    }
-    transaction->AddIntoPageSet(page);
-
-    auto *node = reinterpret_cast<BPlusTreePage *>(page->GetData());
-    while (!node->IsLeafPage()) {
-      auto *internal = reinterpret_cast<InternalPage *>(node);
-      page_id_t child_id = left_most ? internal->ValueAt(0) : internal->Lookup(key, comparator_);
-
-      Page *child_page = buffer_pool_manager_->FetchPage(child_id);
-      if (op == Operation::READ) {
-        child_page->RLatch();
-      } else {
-        child_page->WLatch();
-      }
-
-      auto *child = reinterpret_cast<BPlusTreePage *>(child_page->GetData());
-
-      bool safe = false;
-      if (op == Operation::READ) {
-        safe = true;
-      } else if (op == Operation::INSERT) {
-        // A page splits as soon as its size reaches max_size, so an insert is
-        // only guaranteed not to split it when size + 1 < max_size.
-        safe = child->GetSize() + 1 < child->GetMaxSize();
-      } else {
-        safe = child->GetSize() > child->GetMinSize();
-      }
-
-      if (safe) {
-        // The child will not split/merge, so every ancestor latch can be dropped.
-        for (Page *held : *transaction->GetPageSet()) {
-          if (op == Operation::READ) {
-            held->RUnlatch();
-          } else {
-            held->WUnlatch();
-          }
-          buffer_pool_manager_->UnpinPage(held->GetPageId(), false);
-        }
-        transaction->GetPageSet()->clear();
-      }
-
-      transaction->AddIntoPageSet(child_page);
-      page = child_page;
-      node = child;
-    }
-
-    // While we were waiting for this leaf's latch, another thread may have split
-    // it, in which case `key` now belongs to a leaf further to the right. The
-    // leaf is latched here, so its contents and next pointer are stable.
-    //
-    // A leaf covers the half-open range [its first key, right sibling's first
-    // key). A key larger than this leaf's current maximum can therefore still
-    // belong here (it would simply be appended), so the boundary must come from
-    // the right sibling, not from KeyAt(size - 1).
-    auto *leaf = reinterpret_cast<LeafPage *>(page->GetData());
-    bool belongs_here = true;
-    if (!left_most) {
-      page_id_t next_id = leaf->GetNextPageId();
-      if (next_id != INVALID_PAGE_ID) {
-        Page *next_page = buffer_pool_manager_->FetchPage(next_id);
-        if (next_page != nullptr) {
-          auto *next_leaf = reinterpret_cast<LeafPage *>(next_page->GetData());
-          if (next_leaf->GetSize() > 0) {
-            belongs_here = comparator_(key, next_leaf->KeyAt(0)) < 0;
-          }
-          buffer_pool_manager_->UnpinPage(next_id, false);
-        }
-      }
-    }
-
-    if (belongs_here) {
-      return page;
-    }
-    // The key does not belong to this leaf. Do NOT walk the leaf chain while
-    // holding latches: moving right would drop the ancestor latches and turn the
-    // later parent lookup into a child->parent (reverse order) acquisition,
-    // which can deadlock against a concurrent top-down traversal. Release
-    // everything and retry from the root instead, keeping a single lock order.
-    UnlockAndUnpinAll(transaction, op);
-    retries++;
-    BUSTUB_ASSERT(retries <= 100000, "FindLeafPage gave up after too many retries");
+auto BPLUSTREE_TYPE::FindLeafPage(const KeyType &key, Operation op, Transaction *transaction,
+                                  std::unique_lock<std::mutex> &root_lock) -> Page * {
+  if (root_page_id_ == INVALID_PAGE_ID) {
+    return nullptr;
   }
-}
+  // 先获取根 ID 的 latch，再获取根页 latch，保证根页在交接期间仍有效。
+  Page *page = buffer_pool_manager_->FetchPage(root_page_id_);
+  if (page == nullptr) {
+    return nullptr;
+  }
+  if (op == Operation::READ) {
+    page->RLatch();
+    root_lock.unlock();
+  } else {
+    page->WLatch();
+  }
+  transaction->AddIntoPageSet(page);
 
-INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::GetMinKeyOfSubtree(page_id_t page_id) -> KeyType {
-  Page *page = buffer_pool_manager_->FetchPage(page_id);
   auto *node = reinterpret_cast<BPlusTreePage *>(page->GetData());
   while (!node->IsLeafPage()) {
     auto *internal = reinterpret_cast<InternalPage *>(node);
-    page_id_t child_id = internal->ValueAt(0);
-    buffer_pool_manager_->UnpinPage(page->GetPageId(), false);
-    page = buffer_pool_manager_->FetchPage(child_id);
-    node = reinterpret_cast<BPlusTreePage *>(page->GetData());
+    Page *child_page = buffer_pool_manager_->FetchPage(internal->Lookup(key, comparator_));
+    if (child_page == nullptr) {
+      return nullptr;
+    }
+    if (op == Operation::READ) {
+      child_page->RLatch();
+    } else {
+      child_page->WLatch();
+    }
+    auto *child = reinterpret_cast<BPlusTreePage *>(child_page->GetData());
+    bool safe;
+    if (op == Operation::READ) {
+      safe = true;
+    } else if (op == Operation::INSERT) {
+      safe = !NeedsSplitOnInsert(child);
+    } else {
+      safe = child->GetSize() > child->GetMinSize();
+    }
+    if (safe) {
+      UnlockAndUnpinAll(transaction, op, false);
+      if (root_lock.owns_lock()) {
+        root_lock.unlock();
+      }
+    }
+    transaction->AddIntoPageSet(child_page);
+    page = child_page;
+    node = child;
   }
-  auto *leaf = reinterpret_cast<LeafPage *>(node);
-  KeyType key = leaf->KeyAt(0);
-  buffer_pool_manager_->UnpinPage(page->GetPageId(), false);
-  return key;
+  return page;
 }
 
 INDEX_TEMPLATE_ARGUMENTS
-void BPLUSTREE_TYPE::UnlockAndUnpinAll(Transaction *transaction, Operation op) {
+void BPLUSTREE_TYPE::UnlockAndUnpinAll(Transaction *transaction, Operation op, bool is_dirty) {
   for (Page *page : *transaction->GetPageSet()) {
     if (op == Operation::READ) {
       page->RUnlatch();
     } else {
       page->WUnlatch();
     }
-    buffer_pool_manager_->UnpinPage(page->GetPageId(), op != Operation::READ);
+    buffer_pool_manager_->UnpinPage(page->GetPageId(), is_dirty && op != Operation::READ);
   }
   transaction->GetPageSet()->clear();
 }
@@ -458,146 +530,164 @@ auto BPLUSTREE_TYPE::FindLatchedPage(Transaction *transaction, page_id_t page_id
 }
 
 INDEX_TEMPLATE_ARGUMENTS
-void BPLUSTREE_TYPE::InsertIntoParent(BPlusTreePage *old_node, const KeyType &key, BPlusTreePage *new_node,
-                                      Transaction *transaction) {
-  // Locate old_node's parent through the latch chain we are already holding.
-  // Relying on old_node->GetParentPageId() here would race with a concurrent
-  // split of that parent, which rewrites the parent pointers of its children
-  // while they are not latched.
-  Page *parent_page = nullptr;
-  Page *previous = nullptr;
-  for (Page *held : *transaction->GetPageSet()) {
-    if (held->GetPageId() == old_node->GetPageId()) {
-      parent_page = previous;
-      break;
-    }
-    previous = held;
-  }
+void BPLUSTREE_TYPE::ReleaseWritePage(Transaction *transaction) {
+  auto &path = *transaction->GetPageSet();
+  Page *page = path.back();
+  const auto page_id = page->GetPageId();
+  path.pop_back();
+  page->WUnlatch();
+  buffer_pool_manager_->UnpinPage(page_id, true);
+}
 
-  if (parent_page == nullptr) {
-    BUSTUB_ASSERT(old_node->IsRootPage(), "the top of the latch chain must be the root");
-
-    // The tree grew by one level: build a new root with two children.
-    page_id_t root_id;
-    Page *root_page = buffer_pool_manager_->NewPage(&root_id);
+INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::InsertIntoParent(Page *old_page, const KeyType &key, Transaction *transaction,
+                                     typename std::vector<SplitPage>::iterator right_page, Page *header_page,
+                                     BPlusTreeUndoLog &undo) -> bool {
+  auto *old_node = reinterpret_cast<BPlusTreePage *>(old_page->GetData());
+  auto *new_node = reinterpret_cast<BPlusTreePage *>(right_page->page->GetData());
+  const auto old_id = old_node->GetPageId();
+  const auto new_id = right_page->id;
+  if (old_node->IsRootPage()) {
+    Page *root_page = (right_page + 1)->page;
+    const auto root_id = root_page->GetPageId();
     auto *root = reinterpret_cast<InternalPage *>(root_page->GetData());
     root->Init(root_id, INVALID_PAGE_ID, internal_max_size_);
-    root->SetValueAt(0, old_node->GetPageId());
+    root->SetValueAt(0, old_id);
     root->SetKeyAt(1, key);
-    root->SetValueAt(1, new_node->GetPageId());
+    root->SetValueAt(1, new_id);
     root->SetSize(2);
-
     old_node->SetParentPageId(root_id);
     new_node->SetParentPageId(root_id);
 
-    {
-      std::scoped_lock<std::mutex> lock(root_latch_);
-      root_page_id_ = root_id;
-      UpdateRootPageId(0);
-    }
-    buffer_pool_manager_->UnpinPage(root_id, true);
-    return;
+    root_page_id_ = root_id;
+    UpdateRootPageId(header_page);
+    return true;
   }
 
-  page_id_t parent_id = parent_page->GetPageId();
+  const auto parent_id = old_node->GetParentPageId();
+  Page *parent_page = FindLatchedPage(transaction, parent_id);
+  BUSTUB_ASSERT(parent_page != nullptr, "a splitting page's parent must be latched");
   auto *parent = reinterpret_cast<InternalPage *>(parent_page->GetData());
-
-  parent->InsertNodeAfter(old_node->GetPageId(), key, new_node->GetPageId());
-  new_node->SetParentPageId(parent_id);
-
-  if (parent->GetSize() < parent->GetMaxSize()) {
-    return;
+  if (!NeedsSplitOnInsert(parent)) {
+    parent->InsertNodeAfter(old_id, key, new_id);
+    return true;
   }
 
-  // The parent overflowed: split it as well and recurse upwards.
-  page_id_t new_parent_id;
-  Page *new_parent_page = buffer_pool_manager_->NewPage(&new_parent_id);
+  Page *new_parent_page = (right_page + 1)->page;
+  const auto new_parent_id = new_parent_page->GetPageId();
   auto *new_parent = reinterpret_cast<InternalPage *>(new_parent_page->GetData());
   new_parent->Init(new_parent_id, parent->GetParentPageId(), internal_max_size_);
+  undo.Remember(parent_page);
+  const KeyType up_key = parent->SplitAndInsert(old_id, key, new_id, new_parent);
 
-  parent->MoveHalfTo(new_parent);
-  KeyType up_key = new_parent->KeyAt(0);
-
-  for (int i = 0; i < new_parent->GetSize(); i++) {
-    page_id_t child_id = new_parent->ValueAt(i);
-    Page *child_page = buffer_pool_manager_->FetchPage(child_id);
-    reinterpret_cast<BPlusTreePage *>(child_page->GetData())->SetParentPageId(new_parent_id);
-    buffer_pool_manager_->UnpinPage(child_id, true);
+  // 父页仍持有写 latch，新的父页尚未发布。释放下层页后，逐个获取搬迁的子页。
+  BUSTUB_ASSERT(transaction->GetPageSet()->back() == old_page, "the split must advance up the latch path");
+  ReleaseWritePage(transaction);
+  buffer_pool_manager_->UnpinPage(new_id, true);
+  right_page->page = nullptr;
+  for (int i = 0; i < new_parent->GetSize(); ++i) {
+    const auto child_id = new_parent->ValueAt(i);
+    if (!SetParent(child_id, new_parent_id, transaction, child_id == new_id ? nullptr : &undo)) {
+      return false;
+    }
   }
-
-  InsertIntoParent(parent, up_key, new_parent, transaction);
-  buffer_pool_manager_->UnpinPage(new_parent_id, true);
+  return InsertIntoParent(parent_page, up_key, transaction, right_page + 1, header_page, undo);
 }
 
 INDEX_TEMPLATE_ARGUMENTS
-void BPLUSTREE_TYPE::CoalesceOrRedistribute(Page *node_page, BPlusTreePage *node, Transaction *transaction) {
+auto BPLUSTREE_TYPE::CoalesceOrRedistribute(BPlusTreePage *node, Transaction *transaction,
+                                              BPlusTreeUndoLog &undo) -> bool {
   if (node->IsRootPage()) {
-    AdjustRoot(node_page, node, transaction);
-    return;
+    return AdjustRoot(node, transaction);
   }
 
-  page_id_t parent_id = node->GetParentPageId();
-  Page *parent_page = FindLatchedPage(transaction, parent_id);
-  if (parent_page == nullptr) {
-    parent_page = buffer_pool_manager_->FetchPage(parent_id);
-    parent_page->WLatch();
-    transaction->AddIntoPageSet(parent_page);
-  }
+  Page *parent_page = FindLatchedPage(transaction, node->GetParentPageId());
+  BUSTUB_ASSERT(parent_page != nullptr, "an underflowed page's parent must be latched");
   auto *parent = reinterpret_cast<InternalPage *>(parent_page->GetData());
-
-  int index = parent->ValueIndex(node->GetPageId());
+  const int index = parent->ValueIndex(node->GetPageId());
   BUSTUB_ASSERT(index >= 0, "the underflowed node is not a child of its recorded parent");
-
-  int neighbor_index = (index == 0) ? 1 : index - 1;
-  if (neighbor_index >= parent->GetSize() || neighbor_index < 0) {
-    return;
+  if (parent->GetSize() == 1) {
+    return parent->IsRootPage() && AdjustRoot(parent, transaction);
   }
 
-  page_id_t neighbor_id = parent->ValueAt(neighbor_index);
+  const bool neighbor_is_left = index > 0;
+  const int neighbor_index = neighbor_is_left ? index - 1 : index + 1;
+  const int right_index = neighbor_is_left ? index : neighbor_index;
+  const auto neighbor_id = parent->ValueAt(neighbor_index);
   Page *neighbor_page = buffer_pool_manager_->FetchPage(neighbor_id);
+  if (neighbor_page == nullptr) {
+    return false;
+  }
   neighbor_page->WLatch();
   auto *neighbor = reinterpret_cast<BPlusTreePage *>(neighbor_page->GetData());
-
-  int left_index = std::min(index, neighbor_index);
-  int right_index = std::max(index, neighbor_index);
-  Page *left_page = (left_index == index) ? node_page : neighbor_page;
-  Page *right_page = (left_index == index) ? neighbor_page : node_page;
-  auto *left = reinterpret_cast<BPlusTreePage *>(left_page->GetData());
-  auto *right = reinterpret_cast<BPlusTreePage *>(right_page->GetData());
-
-  if (neighbor->GetSize() > neighbor->GetMinSize()) {
-    Redistribute(left_page, left, right_page, right, parent, right_index);
-  } else {
-    Coalesce(left_page, left, right_page, right, parent, right_index, transaction);
-  }
-
+  auto *left = neighbor_is_left ? neighbor : node;
+  auto *right = neighbor_is_left ? node : neighbor;
+  const bool can_borrow = neighbor->GetSize() > neighbor->GetMinSize();
+  undo.Remember(parent_page);
+  undo.Remember(neighbor_page);
+  Page *node_page = FindLatchedPage(transaction, node->GetPageId());
+  BUSTUB_ASSERT(node_page != nullptr, "an underflowed node must be latched");
+  undo.Remember(node_page);
+  const bool rebalanced =
+      can_borrow ? Redistribute(left, right, parent, right_index, neighbor_is_left, transaction, undo)
+                 : Coalesce(left, right, parent, right_index, transaction, undo);
   neighbor_page->WUnlatch();
   buffer_pool_manager_->UnpinPage(neighbor_id, true);
+  if (!rebalanced) {
+    return false;
+  }
+
+  // 上层合并可能移动这两个兄弟页。保留父页 latch，释放已处理的下层页。
+  if (!can_borrow && parent->GetSize() < parent->GetMinSize()) {
+    ReleaseWritePage(transaction);
+    if (parent->IsRootPage()) {
+      // 删除已完成。单孩子根仍能正确路由，可在帧可用后再收缩。
+      AdjustRoot(parent, transaction);
+      return true;
+    }
+    return CoalesceOrRedistribute(parent, transaction, undo);
+  }
+  return true;
 }
 
 INDEX_TEMPLATE_ARGUMENTS
-void BPLUSTREE_TYPE::Redistribute(Page *left_page, BPlusTreePage *left, Page *right_page, BPlusTreePage *right,
-                                  InternalPage *parent, int right_index) {
-  KeyType middle_key = parent->KeyAt(right_index);
-
+auto BPLUSTREE_TYPE::Redistribute(BPlusTreePage *left, BPlusTreePage *right, InternalPage *parent, int right_index,
+                                  bool borrow_from_left, Transaction *transaction, BPlusTreeUndoLog &undo) -> bool {
   if (left->IsLeafPage()) {
     auto *left_leaf = reinterpret_cast<LeafPage *>(left);
     auto *right_leaf = reinterpret_cast<LeafPage *>(right);
-    right_leaf->MoveFirstToEndOf(left_leaf);
-  } else {
-    auto *left_internal = reinterpret_cast<InternalPage *>(left);
-    auto *right_internal = reinterpret_cast<InternalPage *>(right);
-    right_internal->MoveFirstToEndOf(left_internal, middle_key);
+    if (borrow_from_left) {
+      left_leaf->MoveLastToFrontOf(right_leaf);
+    } else {
+      right_leaf->MoveFirstToEndOf(left_leaf);
+    }
+    parent->SetKeyAt(right_index, right_leaf->KeyAt(0));
+    return true;
   }
 
-  FixParentKey(parent, right_index);
+  auto *left_internal = reinterpret_cast<InternalPage *>(left);
+  auto *right_internal = reinterpret_cast<InternalPage *>(right);
+  const KeyType middle_key = parent->KeyAt(right_index);
+  if (borrow_from_left) {
+    const int last = left_internal->GetSize() - 1;
+    if (!SetParent(left_internal->ValueAt(last), right->GetPageId(), transaction, &undo)) {
+      return false;
+    }
+    parent->SetKeyAt(right_index, left_internal->KeyAt(last));
+    left_internal->MoveLastToFrontOf(right_internal, middle_key);
+  } else {
+    if (!SetParent(right_internal->ValueAt(0), left->GetPageId(), transaction, &undo)) {
+      return false;
+    }
+    parent->SetKeyAt(right_index, right_internal->KeyAt(1));
+    right_internal->MoveFirstToEndOf(left_internal, middle_key);
+  }
+  return true;
 }
 
 INDEX_TEMPLATE_ARGUMENTS
-void BPLUSTREE_TYPE::Coalesce(Page *left_page, BPlusTreePage *left, Page *right_page, BPlusTreePage *right,
-                              InternalPage *parent, int right_index, Transaction *transaction) {
-  KeyType middle_key = parent->KeyAt(right_index);
-
+auto BPLUSTREE_TYPE::Coalesce(BPlusTreePage *left, BPlusTreePage *right, InternalPage *parent, int right_index,
+                              Transaction *transaction, BPlusTreeUndoLog &undo) -> bool {
   if (left->IsLeafPage()) {
     auto *left_leaf = reinterpret_cast<LeafPage *>(left);
     auto *right_leaf = reinterpret_cast<LeafPage *>(right);
@@ -606,80 +696,86 @@ void BPLUSTREE_TYPE::Coalesce(Page *left_page, BPlusTreePage *left, Page *right_
   } else {
     auto *left_internal = reinterpret_cast<InternalPage *>(left);
     auto *right_internal = reinterpret_cast<InternalPage *>(right);
-    right_internal->MoveAllTo(left_internal, middle_key);
+    for (int i = 0; i < right_internal->GetSize(); ++i) {
+      if (!SetParent(right_internal->ValueAt(i), left->GetPageId(), transaction, &undo)) {
+        return false;
+      }
+    }
+    right_internal->MoveAllTo(left_internal, parent->KeyAt(right_index));
   }
-
   parent->RemoveAt(right_index);
   transaction->AddIntoDeletedPageSet(right->GetPageId());
-
-  if (parent->GetSize() < parent->GetMinSize()) {
-    CoalesceOrRedistribute(nullptr, parent, transaction);
-  } else if (parent->IsRootPage() && parent->GetSize() == 1) {
-    AdjustRoot(nullptr, parent, transaction);
-  }
+  return true;
 }
 
 INDEX_TEMPLATE_ARGUMENTS
-void BPLUSTREE_TYPE::AdjustRoot(Page *root_page, BPlusTreePage *root, Transaction *transaction) {
-  if (root->IsLeafPage()) {
-    if (root->GetSize() == 0) {
-      page_id_t root_id = root->GetPageId();
-      {
-        std::scoped_lock<std::mutex> lock(root_latch_);
-        root_page_id_ = INVALID_PAGE_ID;
-        UpdateRootPageId(0);
-      }
-      transaction->AddIntoDeletedPageSet(root_id);
+auto BPLUSTREE_TYPE::SetParent(page_id_t child_id, page_id_t parent_id, Transaction *transaction,
+                             BPlusTreeUndoLog *undo) -> bool {
+  Page *child = FindLatchedPage(transaction, child_id);
+  if (child != nullptr) {
+    if (undo != nullptr) {
+      undo->Remember(child);
     }
-    return;
+    reinterpret_cast<BPlusTreePage *>(child->GetData())->SetParentPageId(parent_id);
+    return true;
   }
 
-  if (root->GetSize() == 1) {
-    // The root lost its separator: its only child becomes the new root.
-    auto *internal = reinterpret_cast<InternalPage *>(root);
-    page_id_t child_id = internal->ValueAt(0);
-    Page *child_page = buffer_pool_manager_->FetchPage(child_id);
-    reinterpret_cast<BPlusTreePage *>(child_page->GetData())->SetParentPageId(INVALID_PAGE_ID);
-    buffer_pool_manager_->UnpinPage(child_id, true);
+  child = buffer_pool_manager_->FetchPage(child_id);
+  if (child == nullptr) {
+    return false;
+  }
+  child->WLatch();
+  if (undo != nullptr) {
+    undo->Remember(child);
+  }
+  reinterpret_cast<BPlusTreePage *>(child->GetData())->SetParentPageId(parent_id);
+  child->WUnlatch();
+  buffer_pool_manager_->UnpinPage(child_id, true);
+  return true;
+}
 
-    page_id_t root_id = root->GetPageId();
-    {
-      std::scoped_lock<std::mutex> lock(root_latch_);
-      root_page_id_ = child_id;
-      UpdateRootPageId(0);
+INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::AdjustRoot(BPlusTreePage *root, Transaction *transaction) -> bool {
+  if (root->GetSize() != root->GetMinSize() - 1) {
+    return true;
+  }
+  Page *header_page = buffer_pool_manager_->FetchPage(HEADER_PAGE_ID);
+  if (header_page == nullptr) {
+    return false;
+  }
+
+  page_id_t replacement = INVALID_PAGE_ID;
+  if (!root->IsLeafPage()) {
+    const auto child_id = reinterpret_cast<const InternalPage *>(root)->ValueAt(0);
+    Page *child_page = FindLatchedPage(transaction, child_id);
+    const auto *child =
+        child_page == nullptr ? nullptr : reinterpret_cast<const BPlusTreePage *>(child_page->GetData());
+    // 若前次延后的根收缩留下单孩子，删除该叶的最后一项时同时移除两页。
+    if (child != nullptr && child->IsLeafPage() && child->GetSize() == 0) {
+      transaction->AddIntoDeletedPageSet(child_id);
+    } else if (SetParent(child_id, INVALID_PAGE_ID, transaction)) {
+      replacement = child_id;
+    } else {
+      buffer_pool_manager_->UnpinPage(HEADER_PAGE_ID, false);
+      return false;
     }
-    transaction->AddIntoDeletedPageSet(root_id);
   }
-}
 
-INDEX_TEMPLATE_ARGUMENTS
-void BPLUSTREE_TYPE::FixParentKey(InternalPage *parent, int index) {
-  if (index <= 0 || index >= parent->GetSize()) {
-    return;
-  }
-  KeyType min_key = GetMinKeyOfSubtree(parent->ValueAt(index));
-  parent->SetKeyAt(index, min_key);
-}
-
-/*
- * Update/Insert root page id in header page(where page_id = 0, header_page is
- * defined under include/page/header_page.h)
- * Call this method everytime root page id is changed.
- * @parameter: insert_record      default value is false. When set to true,
- * insert a record <index_name, root_page_id> into header page instead of
- * updating it.
- */
-INDEX_TEMPLATE_ARGUMENTS
-void BPLUSTREE_TYPE::UpdateRootPageId(int insert_record) {
-  auto *header_page = static_cast<HeaderPage *>(buffer_pool_manager_->FetchPage(HEADER_PAGE_ID));
-  if (insert_record != 0) {
-    // create a new record<index_name + root_page_id> in header_page
-    header_page->InsertRecord(index_name_, root_page_id_);
-  } else {
-    // update root_page_id in header_page
-    header_page->UpdateRecord(index_name_, root_page_id_);
-  }
+  root_page_id_ = replacement;
+  UpdateRootPageId(header_page);
   buffer_pool_manager_->UnpinPage(HEADER_PAGE_ID, true);
+  transaction->AddIntoDeletedPageSet(root->GetPageId());
+  return true;
+}
+
+INDEX_TEMPLATE_ARGUMENTS
+void BPLUSTREE_TYPE::UpdateRootPageId(Page *page) {
+  auto *header_page = static_cast<HeaderPage *>(page);
+  header_page->WLatch();
+  if (!header_page->UpdateRecord(index_name_, root_page_id_) && root_page_id_ != INVALID_PAGE_ID) {
+    header_page->InsertRecord(index_name_, root_page_id_);
+  }
+  header_page->WUnlatch();
 }
 
 /*
@@ -720,13 +816,14 @@ void BPLUSTREE_TYPE::RemoveFromFile(const std::string &file_name, Transaction *t
  */
 INDEX_TEMPLATE_ARGUMENTS
 void BPLUSTREE_TYPE::Draw(BufferPoolManager *bpm, const std::string &outf) {
-  if (IsEmpty()) {
+  const auto root_id = GetRootPageId();
+  if (root_id == INVALID_PAGE_ID) {
     LOG_WARN("Draw an empty tree");
     return;
   }
   std::ofstream out(outf);
   out << "digraph G {" << std::endl;
-  ToGraph(reinterpret_cast<BPlusTreePage *>(bpm->FetchPage(root_page_id_)->GetData()), bpm, out);
+  ToGraph(reinterpret_cast<BPlusTreePage *>(bpm->FetchPage(root_id)->GetData()), bpm, out);
   out << "}" << std::endl;
   out.flush();
   out.close();
@@ -737,11 +834,12 @@ void BPLUSTREE_TYPE::Draw(BufferPoolManager *bpm, const std::string &outf) {
  */
 INDEX_TEMPLATE_ARGUMENTS
 void BPLUSTREE_TYPE::Print(BufferPoolManager *bpm) {
-  if (IsEmpty()) {
+  const auto root_id = GetRootPageId();
+  if (root_id == INVALID_PAGE_ID) {
     LOG_WARN("Print an empty tree");
     return;
   }
-  ToString(reinterpret_cast<BPlusTreePage *>(bpm->FetchPage(root_page_id_)->GetData()), bpm);
+  ToString(reinterpret_cast<BPlusTreePage *>(bpm->FetchPage(root_id)->GetData()), bpm);
 }
 
 /**
