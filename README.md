@@ -118,7 +118,7 @@ cmake --build build --target format
 
 当前 `.clang-tidy` 包含 `AnalyzeTemporaryDtors`，本机 clang-tidy 18 无法解析该旧选项。原始 `check-clang-tidy-p1` 即使返回 0，也必须检查输出是否存在配置错误；本仓库不将这种情况记为检查通过。
 
-GitHub Actions 监听 `main` 的推送和以 `main` 为目标的 PR。作业使用 Ubuntu 24.04 的 GCC 13、CMake 3.28 和 Ninja 构建上文列出的 8 个 P1 和 3 个 P2 测试目标，在 Debug 模式启用 ASan/UBSan，并串行运行正确性用例。任一项目零用例或测试失败都会使作业失败。[查看工作流](.github/workflows/cmake.yml)
+GitHub Actions 监听 `main` 的推送和以 `main` 为目标的 PR。作业使用 Ubuntu 24.04 的 GCC 13、CMake 3.28 和 Ninja 构建 8 个 P1 和 4 个 P2 测试目标，在 Debug 模式启用 ASan/UBSan，并串行运行正确性用例。任一项目零用例或测试失败都会使作业失败。[查看工作流](.github/workflows/cmake.yml)
 
 ## 六人分工约定
 
