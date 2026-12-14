@@ -184,19 +184,19 @@ auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value, Transact
 
   Page *leaf_page = FindLeafPage(key, Operation::INSERT, txn, root_lock);
   if (leaf_page == nullptr) {
-    UnlockAndUnpinAll(txn, Operation::INSERT);
+    UnlockAndUnpinAll(txn, Operation::INSERT, false);
     return false;
   }
 
   auto *leaf = reinterpret_cast<LeafPage *>(leaf_page->GetData());
   if (leaf->Lookup(key, comparator_) >= 0) {
-    UnlockAndUnpinAll(txn, Operation::INSERT);
+    UnlockAndUnpinAll(txn, Operation::INSERT, false);
     return false;
   }
 
   if (!NeedsSplitOnInsert(leaf)) {
     const bool inserted = leaf->Insert(key, value, comparator_);
-    UnlockAndUnpinAll(txn, Operation::INSERT);
+    UnlockAndUnpinAll(txn, Operation::INSERT, inserted);
     return inserted;
   }
 
@@ -219,19 +219,19 @@ auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value, Transact
   const size_t internal_splits = pages_needed - (grows_root ? 2 : 1);
   BPlusTreeUndoLog undo(buffer_pool_manager_);
   if (internal_splits != 0 && !undo.Reserve(1 + internal_splits * (1 + internal_max_size_ / 2 + 1), true)) {
-    UnlockAndUnpinAll(txn, Operation::INSERT);
+    UnlockAndUnpinAll(txn, Operation::INSERT, false);
     return false;
   }
   std::vector<SplitPage> split_pages;
   try {
     split_pages.reserve(pages_needed);
   } catch (const std::bad_alloc &) {
-    UnlockAndUnpinAll(txn, Operation::INSERT);
+    UnlockAndUnpinAll(txn, Operation::INSERT, false);
     return false;
   }
   Page *header_page = grows_root ? buffer_pool_manager_->FetchPage(HEADER_PAGE_ID) : nullptr;
   if (grows_root && header_page == nullptr) {
-    UnlockAndUnpinAll(txn, Operation::INSERT);
+    UnlockAndUnpinAll(txn, Operation::INSERT, false);
     return false;
   }
   for (size_t i = 0; i < pages_needed; ++i) {
@@ -245,7 +245,7 @@ auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value, Transact
       if (header_page != nullptr) {
         buffer_pool_manager_->UnpinPage(HEADER_PAGE_ID, false);
       }
-      UnlockAndUnpinAll(txn, Operation::INSERT);
+      UnlockAndUnpinAll(txn, Operation::INSERT, false);
       return false;
     }
     split_pages.push_back({page_id, page});
@@ -325,7 +325,7 @@ void BPLUSTREE_TYPE::Remove(const KeyType &key, Transaction *transaction) {
   auto *leaf = reinterpret_cast<LeafPage *>(leaf_page->GetData());
   int index = leaf->Lookup(key, comparator_);
   if (index < 0) {
-    UnlockAndUnpinAll(txn, Operation::DELETE);
+    UnlockAndUnpinAll(txn, Operation::DELETE, false);
     return;
   }
 
