@@ -333,4 +333,49 @@ TEST(BPlusTreeConcurrentTestC1, HeaderTracksRootAfterReinsertingIntoEmptyTree) {
   EXPECT_EQ(header->GetRecordCount(), 1);
   EXPECT_TRUE(bpm.UnpinPage(header_id, false));
 }
+
+TEST(BPlusTreeConcurrentTestC1, UnmodifiedOperationsDoNotDirtyPages) {
+  auto key_schema = ParseCreateStatement("a bigint");
+  GenericComparator<8> comparator(key_schema.get());
+  DiskManagerUnlimitedMemory disk;
+  BufferPoolManagerInstance bpm(3, &disk);
+  BPlusTree<GenericKey<8>, RID, GenericComparator<8>> tree("dirty_pk", &bpm, comparator, 2, 4);
+
+  page_id_t header_id = INVALID_PAGE_ID;
+  ASSERT_NE(bpm.NewPage(&header_id), nullptr);
+  ASSERT_EQ(header_id, HEADER_PAGE_ID);
+  ASSERT_TRUE(bpm.UnpinPage(header_id, true));
+
+  GenericKey<8> existing_key;
+  GenericKey<8> split_key;
+  GenericKey<8> missing_key;
+  existing_key.SetFromInteger(1);
+  split_key.SetFromInteger(2);
+  missing_key.SetFromInteger(99);
+
+  ASSERT_TRUE(tree.Insert(existing_key, RID(0, 1)));
+  const auto root_id = tree.GetRootPageId();
+  bpm.FlushAllPages();
+
+  auto check_root_clean = [&]() {
+    Page *root_page = bpm.FetchPage(root_id);
+    ASSERT_NE(root_page, nullptr);
+    EXPECT_FALSE(root_page->IsDirty());
+    EXPECT_TRUE(bpm.UnpinPage(root_id, false));
+  };
+
+  check_root_clean();
+
+  // Duplicate insert should not mark the leaf page dirty.
+  EXPECT_FALSE(tree.Insert(existing_key, RID(0, 1)));
+  check_root_clean();
+
+  // Deleting a non-existent key should not mark the leaf page dirty.
+  tree.Remove(missing_key);
+  check_root_clean();
+
+  // Split allocation failure before editing the tree should not mark the leaf page dirty.
+  EXPECT_FALSE(tree.Insert(split_key, RID(0, 2)));
+  check_root_clean();
+}
 }  // namespace bustub
